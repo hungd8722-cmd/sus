@@ -1,0 +1,1555 @@
+-- ============================================================================
+-- 🩸 RONOVA HUB  |  AUTO CHEST + SERVER HOP + STOP ON CHALICE / KEY
+-- Tính năng:
+-- [1] Tự động tìm và bay nhặt rương (Chest1, Chest2, Chest3 / ChestModels).
+-- [2] Tự chỉnh số lượng rương cần nhặt trên mỗi server trước khi Hop (-5 / -1 / +1 / +5).
+-- [3] Tự động Hop Server khi nhặt đủ số rương đã chỉnh (hoặc khi hết rương).
+-- [4] Tự động DỪNG NGAY LẬP TỨC khi nhận được Cup (God's Chalice / Chén Thánh)
+--     hoặc Key Râu Đen (Fist of Darkness / Nắm Đấm Bóng Tối).
+-- ============================================================================
+
+local env = (getgenv and getgenv()) or _G
+if env.__AutoChestHopCleanup then
+    pcall(env.__AutoChestHopCleanup)
+end
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local function safeGetService(name)
+    local ok, svc = pcall(function()
+        return game:GetService(name)
+    end)
+    return ok and svc or nil
+end
+
+local Players = safeGetService("Players")
+local ReplicatedStorage = safeGetService("ReplicatedStorage")
+local RunService = safeGetService("RunService")
+local TeleportService = safeGetService("TeleportService")
+local HttpService = safeGetService("HttpService")
+local UserInputService = safeGetService("UserInputService")
+local CoreGui = safeGetService("CoreGui")
+local CollectionService = safeGetService("CollectionService")
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local PlaceId = game.PlaceId
+local CurrentJobId = game.JobId
+local CurrentSea = 1
+if PlaceId == 4442272183 or PlaceId == 79091703265657 then
+    CurrentSea = 2
+elseif PlaceId == 7449423635 or PlaceId == 100117331123089 then
+    CurrentSea = 3
+end
+
+-- ============================================================================
+-- 1. CẤU HÌNH & TRẠNG THÁI
+-- ============================================================================
+local Config = {
+    Enabled = false,
+    TargetChestsBeforeHop = 15, -- Số rương nhặt đủ rồi mới Hop (chỉnh tự do trên UI)
+    HopWhenNoChestLeft = true,  -- Tự Hop nếu server không còn rương nào
+    StopOnSpecialItem = true,   -- Tự động dừng khi ra Cup (God's Chalice) hoặc Key Râu Đen (Fist of Darkness)
+    AutoSelectTeam = true,      -- Tự động chọn phe ngay khi vào server để không bị kẹt màn hình chọn phe
+    SelectedTeam = "Pirates",   -- "Pirates" (Hải Tặc) hoặc "Marines" (Hải Quân)
+    WebhookEnabled = false,     -- Gửi thông báo về Discord Webhook khi ra Cup / Key
+    WebhookUrl = "",            -- Dán link Discord Webhook của bạn vào đây
+    FlySpeed = 280,             -- Tốc độ bay tới rương (studs/s)
+    EmptyChestTimeout = 5.0,    -- Chờ 5s nếu không thấy rương nào -> Hop
+    ToggleKey = Enum.KeyCode.RightControl
+}
+
+local ConfigFile = "AutoChestHop_Config_" .. tostring(LocalPlayer.Name or "Player"):gsub("[^%w_]", "") .. ".json"
+local SavedKeys = { "Enabled", "TargetChestsBeforeHop", "HopWhenNoChestLeft", "StopOnSpecialItem", "AutoSelectTeam", "SelectedTeam", "WebhookEnabled", "WebhookUrl", "FlySpeed" }
+
+local function saveConfig()
+    if not writefile then return end
+    pcall(function()
+        local out = {}
+        for _, k in ipairs(SavedKeys) do out[k] = Config[k] end
+        writefile(ConfigFile, HttpService:JSONEncode(out))
+    end)
+end
+
+local function loadConfig()
+    if not readfile or not isfile then return end
+    pcall(function()
+        if not isfile(ConfigFile) then return end
+        local raw = readfile(ConfigFile)
+        local dec = HttpService:JSONDecode(raw)
+        if type(dec) == "table" then
+            for _, k in ipairs(SavedKeys) do
+                if dec[k] ~= nil and type(dec[k]) == type(Config[k]) then
+                    Config[k] = dec[k]
+                end
+            end
+        end
+    end)
+end
+loadConfig()
+
+local State = {
+    Running = true,
+    IsHopping = false,
+    CollectedInServer = 0,
+    TotalCollected = 0,
+    FoundSpecialItem = nil,
+    MoveTargetPos = nil,
+    VisitedChests = {},
+    VisitedServers = { [CurrentJobId] = os.time() },
+    HopSessionId = 0,
+    LastHopFinishClock = 0,
+    TeleportFailFlag = false,
+    TeleportFailResult = nil,
+    NoChestSince = nil,
+    PatrolIslandIdx = 1,
+    PatrolOrder = nil,
+    PatrolArrivedClock = nil,
+    Connections = {}
+}
+
+local updateStatusUI
+local updateStatsUI
+local syncToggleVisual
+
+-- ============================================================================
+-- 2. NHẬN DIỆN CUP (GOD'S CHALICE) & KEY RÂU ĐEN (FIST OF DARKNESS)
+-- ============================================================================
+local SpecialItemKeywords = {
+    { Keyword = "god's chalice",    Label = "Cup (God's Chalice)" },
+    { Keyword = "sweet chalice",    Label = "Cup (Sweet Chalice)" },
+    { Keyword = "chén thánh",       Label = "Cup (Chén Thánh)" },
+    { Keyword = "fist of darkness", Label = "Key Râu Đen (Fist of Darkness)" },
+    { Keyword = "nắm đấm bóng tối", Label = "Key Râu Đen (Nắm Đấm Bóng Tối)" }
+}
+
+local function checkSpecialItemInInventory()
+    local containers = { LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }
+    for _, cont in ipairs(containers) do
+        if cont then
+            for _, item in ipairs(cont:GetChildren()) do
+                if item:IsA("Tool") then
+                    local low = string.lower(tostring(item.Name or ""))
+                    for _, entry in ipairs(SpecialItemKeywords) do
+                        if string.find(low, entry.Keyword, 1, true) then
+                            return entry.Label, item.Name
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function sendWebhookNotification(titleText, descText, embedColor, isManualTest)
+    local url = tostring(Config.WebhookUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if url == "" or not (string.find(url, "^https://") or string.find(url, "^http://")) then
+        if isManualTest and updateStatusUI then
+            updateStatusUI("⚠️ Chưa nhập đúng link Discord Webhook!", Color3.fromRGB(250, 204, 96))
+        end
+        return false
+    end
+
+    local reqFn = (syn and syn.request) or http_request or request or (fluxus and fluxus.request) or (http and http.request)
+    if not reqFn then
+        if isManualTest and updateStatusUI then
+            updateStatusUI("⚠️ Executor không hỗ trợ HTTP POST (request)", Color3.fromRGB(220, 76, 98))
+        end
+        return false
+    end
+
+    task.spawn(function()
+        local payload = {
+            username = "Ronova Hub",
+            embeds = {
+                {
+                    title = tostring(titleText),
+                    description = tostring(descText),
+                    color = embedColor or 5431962,
+                    fields = {
+                        { name = "Người chơi", value = tostring(LocalPlayer.Name or "Player"), inline = true },
+                        { name = "Tổng rương", value = tostring(State.TotalCollected or 0), inline = true },
+                        { name = "PlaceId", value = tostring(PlaceId), inline = true },
+                        { name = "JobId", value = "`" .. tostring(CurrentJobId) .. "`", inline = false }
+                    },
+                    footer = { text = "Ronova Hub • " .. os.date("%H:%M:%S") }
+                }
+            }
+        }
+        local ok, resp = pcall(reqFn, {
+            Url = url,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode(payload)
+        })
+        if isManualTest and updateStatusUI then
+            local statusCode = (type(resp) == "table" and tonumber(resp.StatusCode)) or 0
+            if ok and (statusCode == 200 or statusCode == 204 or statusCode == 0) then
+                updateStatusUI("✅ Đã gửi tin nhắn Test Webhook thành công!", Color3.fromRGB(82, 226, 154))
+            else
+                updateStatusUI("⚠️ Gửi Webhook thất bại (Mã: " .. tostring(statusCode) .. ")", Color3.fromRGB(220, 76, 98))
+            end
+        end
+    end)
+    return true
+end
+
+local function triggerStopOnSpecialItem(label, rawName)
+    Config.Enabled = false
+    State.IsHopping = false
+    State.MoveTargetPos = nil
+    State.FoundSpecialItem = rawName or label
+    saveConfig()
+    if Config.WebhookEnabled then
+        sendWebhookNotification(
+            "🎉 ĐÃ TÌM THẤY VẬT PHẨM HIẾM!",
+            string.format("Đã nhặt được **%s** (`%s`) và tự động dừng script!", tostring(label), tostring(rawName or label)),
+            5431962,
+            false
+        )
+    end
+    if syncToggleVisual then pcall(syncToggleVisual) end
+    if updateStatsUI then pcall(updateStatsUI) end
+    if updateStatusUI then
+        updateStatusUI("🎉 ĐÃ NHẶT ĐƯỢC: " .. tostring(label) .. " -> ĐÃ DỪNG TỰ ĐỘNG!", Color3.fromRGB(82, 226, 154))
+    end
+end
+
+-- Lắng nghe tức thì khi có vật phẩm mới vào Backpack hoặc Character
+local function watchContainerForSpecialItem(container)
+    if not container then return end
+    table.insert(State.Connections, container.ChildAdded:Connect(function(child)
+        if not Config.StopOnSpecialItem or not Config.Enabled then return end
+        if child and child:IsA("Tool") then
+            local low = string.lower(tostring(child.Name or ""))
+            for _, entry in ipairs(SpecialItemKeywords) do
+                if string.find(low, entry.Keyword, 1, true) then
+                    triggerStopOnSpecialItem(entry.Label, child.Name)
+                    break
+                end
+            end
+        end
+    end))
+end
+
+watchContainerForSpecialItem(LocalPlayer:FindFirstChild("Backpack"))
+watchContainerForSpecialItem(LocalPlayer.Character)
+table.insert(State.Connections, LocalPlayer.CharacterAdded:Connect(function(newChar)
+    State.MoveTargetPos = nil
+    watchContainerForSpecialItem(newChar)
+    task.delay(0.5, function()
+        watchContainerForSpecialItem(LocalPlayer:FindFirstChild("Backpack"))
+    end)
+end))
+
+-- ============================================================================
+-- 3. HỆ THỐNG BAY MƯỢT & TÌM RƯƠNG
+-- ============================================================================
+local function getCharacterRoot()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if root and hum and hum.Health > 0 then
+        return root, hum
+    end
+    return nil, nil
+end
+
+local function removeAntiFall()
+    local char = LocalPlayer.Character
+    if not char then return end
+    for _, partName in ipairs({ "HumanoidRootPart", "Head" }) do
+        local p = char:FindFirstChild(partName)
+        local bv = p and p:FindFirstChild("AutoChestAntiFall")
+        if bv then bv:Destroy() end
+    end
+    for _, obj in ipairs(char:GetDescendants()) do
+        if obj:IsA("BasePart") and (obj.Name == "HumanoidRootPart" or obj.Name == "Head" or obj.Name == "Torso" or obj.Name == "UpperTorso" or obj.Name == "LowerTorso") then
+            obj.CanCollide = true
+        end
+    end
+end
+
+table.insert(State.Connections, RunService.Stepped:Connect(function()
+    if not Config.Enabled or not State.MoveTargetPos then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    for _, obj in ipairs(char:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.CanCollide then
+            obj.CanCollide = false
+        end
+    end
+end))
+
+table.insert(State.Connections, RunService.Heartbeat:Connect(function(dt)
+    if not State.Running then return end
+    local root, hum = getCharacterRoot()
+    if not root or not hum then return end
+
+    if not Config.Enabled or State.IsHopping or not State.MoveTargetPos then
+        removeAntiFall()
+        return
+    end
+
+    if hum.Sit then hum.Sit = false end
+
+    local bv = root:FindFirstChild("AutoChestAntiFall")
+    if not bv then
+        bv = Instance.new("BodyVelocity")
+        bv.Name = "AutoChestAntiFall"
+        bv.P = 1500
+        bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+        bv.Velocity = Vector3.zero
+        bv.Parent = root
+    else
+        bv.Velocity = Vector3.zero
+    end
+
+    local frameDt = (dt and dt > 0 and dt <= 0.5) and dt or (1 / 60)
+    local curPos = root.Position
+    local targetPos = State.MoveTargetPos
+    local diff = targetPos - curPos
+    local dist = diff.Magnitude
+
+    if dist > 1400 then
+        pcall(function() LocalPlayer:RequestStreamAroundAsync(targetPos) end)
+    end
+
+    local maxStep = math.max(50, tonumber(Config.FlySpeed) or 280) * frameDt
+    if dist <= maxStep or dist <= 0.5 then
+        root.CFrame = CFrame.new(targetPos.X, targetPos.Y, targetPos.Z)
+    else
+        local nx = curPos.X + (diff.X / dist) * maxStep
+        local ny = curPos.Y + (diff.Y / dist) * maxStep
+        local nz = curPos.Z + (diff.Z / dist) * maxStep
+        root.CFrame = CFrame.new(nx, ny, nz)
+    end
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+end))
+
+local function isChestValid(chestObj)
+    if not chestObj or not chestObj.Parent then return false, nil end
+    if not (chestObj:IsA("Model") or chestObj:IsA("BasePart")) then return false, nil end
+    if State.VisitedChests[chestObj] then return false, nil end
+
+    -- Kiểm tra rương chưa bị mở / vô hiệu hóa
+    local okOpened, isOpened = pcall(function()
+        return chestObj:GetAttribute("IsOpened") == true
+            or chestObj:GetAttribute("IsDisabled") == true
+            or (chestObj:FindFirstChild("IsOpened") and chestObj.IsOpened.Value == true)
+            or (chestObj:FindFirstChild("IsDisabled") and chestObj.IsDisabled.Value == true)
+    end)
+    if okOpened and isOpened then return false, nil end
+
+    -- Tìm đúng BasePart chứa TouchTransmitter (TouchInterest) để chạm nhặt rương chính xác 100%
+    local touchTrans = chestObj:FindFirstChildWhichIsA("TouchTransmitter", true)
+    local part = (touchTrans and touchTrans.Parent and touchTrans.Parent:IsA("BasePart")) and touchTrans.Parent or nil
+
+    if not part then
+        if chestObj:IsA("BasePart") then
+            part = chestObj
+        elseif chestObj:IsA("Model") then
+            local candRoot = chestObj:FindFirstChild("RootPart")
+            local candMain = chestObj:FindFirstChild("Main")
+            if candRoot and candRoot:IsA("BasePart") then
+                part = candRoot
+            elseif candMain and candMain:IsA("BasePart") then
+                part = candMain
+            elseif chestObj.PrimaryPart and chestObj.PrimaryPart:IsA("BasePart") then
+                part = chestObj.PrimaryPart
+            else
+                part = chestObj:FindFirstChildWhichIsA("BasePart", true)
+            end
+        end
+    end
+    if not (part and part:IsA("BasePart")) then return false, nil end
+
+    -- Nếu rương không có TouchInterest và không còn phần thân nào hiển thị -> đã bị nhặt
+    if not touchTrans then
+        local hasVisiblePart = false
+        if chestObj:IsA("BasePart") then
+            hasVisiblePart = (chestObj.Transparency < 0.99)
+        else
+            for _, d in ipairs(chestObj:GetDescendants()) do
+                if d:IsA("BasePart") and d.Transparency < 0.99 then
+                    hasVisiblePart = true
+                    break
+                end
+            end
+        end
+        if not hasVisiblePart then return false, nil end
+    end
+
+    return true, part
+end
+
+local function findNearestChest()
+    local root = getCharacterRoot()
+    if not root then return nil, nil, math.huge end
+
+    local bestChest, bestPart, bestDist = nil, nil, math.huge
+    local function scanContainer(container)
+        if not container then return end
+        for _, obj in ipairs(container:GetDescendants()) do
+            if obj:IsA("Model") or obj:IsA("BasePart") then
+                local n = tostring(obj.Name or "")
+                if n == "Chest1" or n == "Chest2" or n == "Chest3" or string.find(n, "Chest", 1, true) then
+                    local ok, part = isChestValid(obj)
+                    if ok and part then
+                        local d = (part.Position - root.Position).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestChest = obj
+                            bestPart = part
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 1. Quét theo Tag chuẩn Blox Fruits ("_ChestTagged") để lấy cả các rương ở đảo xa
+    if CollectionService and CollectionService.GetTagged then
+        local okTag, tagged = pcall(function() return CollectionService:GetTagged("_ChestTagged") end)
+        if okTag and type(tagged) == "table" then
+            for _, obj in ipairs(tagged) do
+                if obj and obj.Parent and (obj:IsA("Model") or obj:IsA("BasePart")) then
+                    local ok, part = isChestValid(obj)
+                    if ok and part then
+                        local d = (part.Position - root.Position).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestChest = obj
+                            bestPart = part
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Quét trong workspace.ChestModels & workspace.Map & workspace
+    if not bestChest then
+        scanContainer(workspace:FindFirstChild("ChestModels"))
+    end
+    if not bestChest then
+        scanContainer(workspace:FindFirstChild("Map"))
+    end
+    if not bestChest then
+        for _, child in ipairs(workspace:GetChildren()) do
+            if child:IsA("Model") or child:IsA("BasePart") then
+                local n = tostring(child.Name or "")
+                if n == "Chest1" or n == "Chest2" or n == "Chest3" or string.find(n, "Chest", 1, true) then
+                    local ok, part = isChestValid(child)
+                    if ok and part then
+                        local d = (part.Position - root.Position).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestChest = child
+                            bestPart = part
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestChest, bestPart, bestDist
+end
+
+local IslandPatrolBySea = {
+    [1] = {
+        { Name = "Starter",          Pos = Vector3.new(1059, 45, 1549) },
+        { Name = "Middle Town",      Pos = Vector3.new(-655, 45, 1436) },
+        { Name = "Jungle",           Pos = Vector3.new(-1598, 60, 153) },
+        { Name = "Pirate Village",   Pos = Vector3.new(-1140, 45, 3829) },
+        { Name = "Desert",           Pos = Vector3.new(894, 45, 4392) },
+        { Name = "Frozen Village",   Pos = Vector3.new(1389, 105, -1298) },
+        { Name = "Marine Fortress",  Pos = Vector3.new(-5039, 60, 4324) },
+        { Name = "Skylands",         Pos = Vector3.new(-4839, 735, -2617) },
+        { Name = "Prison",           Pos = Vector3.new(5308, 45, 474) },
+        { Name = "Colosseum",        Pos = Vector3.new(-1580, 45, -2986) },
+        { Name = "Magma Village",    Pos = Vector3.new(-5313, 45, 8515) },
+        { Name = "Fountain City",    Pos = Vector3.new(5259, 65, 4050) }
+    },
+    [2] = {
+        { Name = "Kingdom of Rose",  Pos = Vector3.new(-380, 95, 297) },
+        { Name = "Green Zone",       Pos = Vector3.new(-2440, 95, -3216) },
+        { Name = "Graveyard",        Pos = Vector3.new(-5497, 70, -795) },
+        { Name = "Snow Mountain",    Pos = Vector3.new(609, 420, -5372) },
+        { Name = "Hot and Cold",     Pos = Vector3.new(-5800, 50, -5100) },
+        { Name = "Ice Castle",       Pos = Vector3.new(5667, 55, -6486) },
+        { Name = "Forgotten Island", Pos = Vector3.new(-3054, 255, -10142) }
+    },
+    [3] = {
+        { Name = "Port Town",        Pos = Vector3.new(-290, 65, 5581) },
+        { Name = "Hydra Island",     Pos = Vector3.new(5448, 620, 751) },
+        { Name = "Great Tree",       Pos = Vector3.new(2180, 60, -6741) },
+        { Name = "Floating Turtle",  Pos = Vector3.new(-13234, 355, -7625) },
+        { Name = "Castle on the Sea",Pos = Vector3.new(-5075, 335, -3150) },
+        { Name = "Haunted Castle",   Pos = Vector3.new(-9516, 195, 6078) },
+        { Name = "Peanut Land",      Pos = Vector3.new(-2104, 65, -10194) },
+        { Name = "Ice Cream Land",   Pos = Vector3.new(-820, 85, -10965) },
+        { Name = "Cake Land",        Pos = Vector3.new(-2021, 65, -12028) },
+        { Name = "Chocolate Land",   Pos = Vector3.new(233, 55, -12200) },
+        { Name = "Tiki Outpost",     Pos = Vector3.new(-16547, 80, -173) }
+    }
+}
+
+local function buildNearestIslandOrder(rootPos)
+    local patrolList = IslandPatrolBySea[CurrentSea] or IslandPatrolBySea[1]
+    local sorted = {}
+    for _, wp in ipairs(patrolList) do
+        table.insert(sorted, {
+            Name = wp.Name,
+            Pos = wp.Pos,
+            Dist = (wp.Pos - rootPos).Magnitude
+        })
+    end
+    table.sort(sorted, function(a, b)
+        return a.Dist < b.Dist
+    end)
+    return sorted
+end
+
+-- ============================================================================
+-- 4. HỆ THỐNG HOP SERVER
+-- ============================================================================
+local function httpGetUrl(url)
+    local ok, res = pcall(game.HttpGet, game, url)
+    if ok and type(res) == "string" and #res > 0 then return res end
+    local reqFn = (syn and syn.request) or http_request or request or (fluxus and fluxus.request)
+    if reqFn then
+        local rOk, resp = pcall(reqFn, { Url = url, Method = "GET" })
+        if rOk and type(resp) == "table" and type(resp.Body) == "string" then
+            return resp.Body
+        end
+    end
+    return nil
+end
+
+local VisitedServersFile = "RonovaHub_Visited_" .. tostring(LocalPlayer.Name or "Player"):gsub("[^%w_]", "") .. ".json"
+local VISITED_SERVER_TTL = 1800 -- 30 phút
+
+local function loadVisitedServers()
+    local now = os.time()
+    State.VisitedServers = { [CurrentJobId] = now }
+    if not readfile or not isfile then return end
+    pcall(function()
+        if not isfile(VisitedServersFile) then return end
+        local dec = HttpService:JSONDecode(readfile(VisitedServersFile))
+        if type(dec) == "table" then
+            for jobId, ts in pairs(dec) do
+                if type(jobId) == "string" and type(ts) == "number" and (now - ts) < VISITED_SERVER_TTL then
+                    State.VisitedServers[jobId] = ts
+                end
+            end
+        end
+        State.VisitedServers[CurrentJobId] = now
+    end)
+end
+
+local function saveVisitedServers()
+    if not writefile then return end
+    pcall(function()
+        local now = os.time()
+        local entries = {}
+        for jobId, ts in pairs(State.VisitedServers) do
+            if type(jobId) == "string" and type(ts) == "number" and (now - ts) < VISITED_SERVER_TTL then
+                table.insert(entries, { id = jobId, ts = ts })
+            end
+        end
+        table.sort(entries, function(a, b) return a.ts > b.ts end)
+        local trimmed = {}
+        for i = 1, math.min(#entries, 150) do
+            trimmed[entries[i].id] = entries[i].ts
+        end
+        trimmed[CurrentJobId] = now
+        writefile(VisitedServersFile, HttpService:JSONEncode(trimmed))
+    end)
+end
+
+loadVisitedServers()
+saveVisitedServers()
+
+table.insert(State.Connections, TeleportService.TeleportInitFailed:Connect(function(player, teleportResult)
+    if player == LocalPlayer then
+        State.TeleportFailFlag = true
+        State.TeleportFailResult = teleportResult
+        if State.IsHopping and updateStatusUI then
+            updateStatusUI("⚠️ Server lỗi/đầy (" .. tostring(teleportResult and teleportResult.Name or "Failed") .. "), đổi server khác...", Color3.fromRGB(250, 204, 96))
+        end
+    end
+end))
+
+local function shuffleList(tbl)
+    for i = #tbl, 2, -1 do
+        local j = math.random(1, i)
+        tbl[i], tbl[j] = tbl[j], tbl[i]
+    end
+end
+
+local function collectBrowserServers(allowVisited)
+    local serverBrowser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+    if not serverBrowser then return {} end
+
+    local fresh = {}
+    local seen = {}
+    for page = 1, 8 do
+        if not State.Running or not State.IsHopping then break end
+        local ok, servers = pcall(function() return serverBrowser:InvokeServer(page) end)
+        if not ok or type(servers) ~= "table" or next(servers) == nil then break end
+
+        for jobId, info in pairs(servers) do
+            if type(jobId) == "string" and jobId ~= CurrentJobId and not seen[jobId] and type(info) == "table" then
+                local isVisited = State.VisitedServers[jobId] ~= nil
+                if allowVisited or not isVisited then
+                    local count = tonumber(info.Count or info["Count"] or info.playing) or 12
+                    if count >= 2 and count <= 10 then
+                        seen[jobId] = true
+                        table.insert(fresh, {
+                            id = jobId,
+                            playing = count,
+                            visitedAt = State.VisitedServers[jobId] or 0,
+                            source = "browser"
+                        })
+                    end
+                end
+            end
+        end
+        if #fresh >= 25 then break end
+    end
+
+    if allowVisited then
+        table.sort(fresh, function(a, b) return a.visitedAt < b.visitedAt end)
+    else
+        shuffleList(fresh)
+    end
+    return fresh
+end
+
+local function fetchServersFromApi(allowVisited)
+    local list = {}
+    local seen = {}
+    local cursor = ""
+    local sortOrder = (math.random(1, 2) == 1) and "Asc" or "Desc"
+
+    for _ = 1, 3 do
+        local url = string.format(
+            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true%s",
+            PlaceId,
+            sortOrder,
+            cursor ~= "" and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+        )
+        local raw = httpGetUrl(url)
+        if not raw then break end
+        local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+        if not ok or type(data) ~= "table" or type(data.data) ~= "table" then break end
+
+        for _, srv in ipairs(data.data) do
+            if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= CurrentJobId and not seen[srv.id] then
+                local isVisited = State.VisitedServers[srv.id] ~= nil
+                if allowVisited or not isVisited then
+                    local count = tonumber(srv.playing) or 0
+                    local maxP = tonumber(srv.maxPlayers) or 12
+                    if count >= 2 and count <= (maxP - 2) then
+                        seen[srv.id] = true
+                        table.insert(list, {
+                            id = srv.id,
+                            playing = count,
+                            visitedAt = State.VisitedServers[srv.id] or 0,
+                            source = "api"
+                        })
+                    end
+                end
+            end
+        end
+
+        if #list >= 25 then break end
+        if data.nextPageCursor and data.nextPageCursor ~= "" then
+            cursor = data.nextPageCursor
+            task.wait(0.15)
+        else
+            break
+        end
+    end
+
+    if allowVisited then
+        table.sort(list, function(a, b) return a.visitedAt < b.visitedAt end)
+    else
+        shuffleList(list)
+    end
+    return list
+end
+
+local function tryTeleportCandidate(jobId, source, sessionId)
+    if not State.Running or not State.IsHopping or sessionId ~= State.HopSessionId then
+        return false
+    end
+    if Config.StopOnSpecialItem then
+        local spLabel, spRaw = checkSpecialItemInInventory()
+        if spLabel then
+            triggerStopOnSpecialItem(spLabel, spRaw)
+            return true
+        end
+    end
+
+    State.VisitedServers[jobId] = os.time()
+    saveVisitedServers()
+
+    State.TeleportFailFlag = false
+    State.TeleportFailResult = nil
+
+    local serverBrowser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+    if source == "browser" and serverBrowser then
+        pcall(function() serverBrowser:InvokeServer("teleport", tostring(jobId)) end)
+    else
+        pcall(function() TeleportService:TeleportToPlaceInstance(PlaceId, tostring(jobId), LocalPlayer) end)
+    end
+
+    local maxWait = (source == "browser") and 1.6 or 2.0
+    local waited = 0
+    while waited < maxWait do
+        if not State.Running or not State.IsHopping or sessionId ~= State.HopSessionId then
+            return false
+        end
+        if State.TeleportFailFlag then
+            if State.TeleportFailResult == Enum.TeleportResult.Flooded then
+                task.wait(2.5)
+            else
+                task.wait(0.15)
+            end
+            return false
+        end
+        task.wait(0.15)
+        waited = waited + 0.15
+    end
+    return false
+end
+
+local function hopServer(reason, isManual)
+    if State.IsHopping and not isManual then return end
+    if not isManual and (os.clock() - (State.LastHopFinishClock or 0)) < 3.0 then return end
+
+    if Config.StopOnSpecialItem then
+        local spLabel, spRaw = checkSpecialItemInInventory()
+        if spLabel then
+            triggerStopOnSpecialItem(spLabel, spRaw)
+            return
+        end
+    end
+
+    State.HopSessionId = (State.HopSessionId or 0) + 1
+    local mySessionId = State.HopSessionId
+
+    State.IsHopping = true
+    State.MoveTargetPos = nil
+    State.NoChestSince = nil
+    removeAntiFall()
+
+    if updateStatusUI then
+        updateStatusUI("🌐 Đang Hop Server (" .. tostring(reason or "Đủ rương") .. ")...", Color3.fromRGB(250, 204, 96))
+    end
+
+    task.spawn(function()
+        -- Tầng 1: Quét __ServerBrowser (nhanh, không giới hạn HTTP)
+        local browserList = collectBrowserServers(false)
+        for _, srv in ipairs(browserList) do
+            if not State.Running or not State.IsHopping or mySessionId ~= State.HopSessionId then break end
+            if tryTeleportCandidate(srv.id, "browser", mySessionId) then break end
+        end
+
+        -- Tầng 2: Quét Roblox Public API dùng TeleportToPlaceInstance trực tiếp
+        if State.Running and State.IsHopping and mySessionId == State.HopSessionId then
+            local apiList = fetchServersFromApi(false)
+            for _, srv in ipairs(apiList) do
+                if not State.Running or not State.IsHopping or mySessionId ~= State.HopSessionId then break end
+                if tryTeleportCandidate(srv.id, "api", mySessionId) then break end
+            end
+        end
+
+        -- Tầng 3: Nới lỏng sang server cũ nhất nếu hết server mới
+        if State.Running and State.IsHopping and mySessionId == State.HopSessionId then
+            local fallbackBrowser = collectBrowserServers(true)
+            for i = 1, math.min(#fallbackBrowser, 5) do
+                if not State.Running or not State.IsHopping or mySessionId ~= State.HopSessionId then break end
+                if tryTeleportCandidate(fallbackBrowser[i].id, "browser", mySessionId) then break end
+            end
+        end
+
+        -- Tầng 4: Dự phòng cuối cùng nếu cả API lẫn Browser đều lỗi/HTTP 429
+        if State.Running and State.IsHopping and mySessionId == State.HopSessionId then
+            if updateStatusUI then
+                updateStatusUI("🌐 Đang chuyển server ngẫu nhiên (dự phòng)...", Color3.fromRGB(250, 204, 96))
+            end
+            pcall(function() TeleportService:Teleport(PlaceId, LocalPlayer) end)
+            task.wait(2.5)
+        end
+
+        if mySessionId == State.HopSessionId then
+            State.IsHopping = false
+            State.LastHopFinishClock = os.clock()
+        end
+    end)
+end
+
+-- ============================================================================
+-- 4B. TỰ ĐỘNG CHỌN PHE (TRÁNH KẸT MÀN HÌNH CHỌN PHE KHI HOP SERVER)
+-- ============================================================================
+local function ensureSelectedTeam(forceNow)
+    if not Config.AutoSelectTeam then return end
+    local targetTeam = (Config.SelectedTeam == "Marines") and "Marines" or "Pirates"
+
+    local currentTeamName = nil
+    pcall(function()
+        if LocalPlayer.Team then
+            currentTeamName = tostring(LocalPlayer.Team.Name)
+        end
+    end)
+
+    local chooseTeamVisible = false
+    pcall(function()
+        local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+        local mainGui = pGui and pGui:FindFirstChild("Main")
+        local chooseTeam = mainGui and mainGui:FindFirstChild("ChooseTeam")
+        if chooseTeam and chooseTeam.Visible then
+            chooseTeamVisible = true
+        end
+    end)
+
+    if currentTeamName == targetTeam and not chooseTeamVisible then
+        return
+    end
+    if not forceNow and State.LastSelectTeamClock and (os.clock() - State.LastSelectTeamClock) < 1.2 then
+        return
+    end
+    State.LastSelectTeamClock = os.clock()
+
+    pcall(function()
+        local rem = ReplicatedStorage:FindFirstChild("Remotes")
+        local commF = rem and rem:FindFirstChild("CommF_")
+        if commF then
+            commF:InvokeServer("SetTeam", targetTeam)
+        end
+    end)
+end
+
+if Config.AutoSelectTeam then
+    task.spawn(function()
+        ensureSelectedTeam(true)
+    end)
+end
+
+-- ============================================================================
+-- 5. VÒNG LẶP CHÍNH NHẶT RƯƠNG & KIỂM TRA ĐỦ SỐ LƯỢNG -> HOP
+-- ============================================================================
+task.spawn(function()
+    while State.Running do
+        task.wait(0.12)
+        if Config.AutoSelectTeam then
+            ensureSelectedTeam(false)
+        end
+        if Config.Enabled and not State.IsHopping then
+            -- 1. Kiểm tra Cup / Key Râu Đen liên tục
+            if Config.StopOnSpecialItem then
+                local spLabel, spRaw = checkSpecialItemInInventory()
+                if spLabel then
+                    triggerStopOnSpecialItem(spLabel, spRaw)
+                    continue
+                end
+            end
+
+            -- 2. Kiểm tra đã nhặt đủ số lượng rương để Hop chưa
+            if State.CollectedInServer >= Config.TargetChestsBeforeHop then
+                hopServer(string.format("Đã nhặt đủ %d/%d rương", State.CollectedInServer, Config.TargetChestsBeforeHop))
+                continue
+            end
+
+            -- 3. Tìm và bay tới rương gần nhất (bọc pcall an toàn tuyệt đối)
+            local okScan, chestObj, chestPart, dist = pcall(findNearestChest)
+            if not okScan then
+                chestObj, chestPart, dist = nil, nil, math.huge
+            end
+            if chestObj and chestPart then
+                State.NoChestSince = nil
+                State.PatrolArrivedClock = nil
+                State.MoveTargetPos = chestPart.Position
+
+                if updateStatusUI then
+                    updateStatusUI(string.format("🪙 Đang nhặt %s (%dm)...", tostring(chestObj.Name), math.floor(dist)), Color3.fromRGB(82, 226, 154))
+                end
+
+                local root = getCharacterRoot()
+                if root and dist <= 22 then
+                    if firetouchinterest then
+                        pcall(firetouchinterest, root, chestPart, 0)
+                        pcall(firetouchinterest, root, chestPart, 1)
+                    end
+                    task.wait(0.15)
+                    -- Xác nhận đã nhặt (rương biến mất, mất TouchInterest, hoặc nhân vật đã chạm trực tiếp vào rương)
+                    local stillValid = isChestValid(chestObj)
+                    if not stillValid or (chestPart.Parent == nil) or dist <= 10 then
+                        State.VisitedChests[chestObj] = true
+                        State.CollectedInServer = State.CollectedInServer + 1
+                        State.TotalCollected = State.TotalCollected + 1
+                        if updateStatsUI then pcall(updateStatsUI) end
+                    end
+                end
+            else
+                local root = getCharacterRoot()
+                if not root then
+                    -- Nhân vật chưa spawn xong (đang ở màn hình chọn phe) -> Chờ spawn, KHÔNG báo hết rương!
+                    State.MoveTargetPos = nil
+                    State.NoChestSince = nil
+                    if updateStatusUI then
+                        updateStatusUI("⏳ Đang chờ nhân vật vào bản đồ...", Color3.fromRGB(88, 166, 255))
+                    end
+                    continue
+                end
+
+                -- Tạo lộ trình ưu tiên đảo HIỆN TẠI (gần nhất) trước, hết rương đảo này mới sang đảo kế tiếp!
+                if not State.PatrolOrder then
+                    State.PatrolOrder = buildNearestIslandOrder(root.Position)
+                    State.PatrolIslandIdx = 1
+                end
+                local patrolList = State.PatrolOrder
+                if State.PatrolIslandIdx > #patrolList then
+                    if Config.HopWhenNoChestLeft then
+                        State.MoveTargetPos = nil
+                        if not State.NoChestSince then
+                            State.NoChestSince = os.clock()
+                        end
+                        local elapsed = os.clock() - State.NoChestSince
+                        if updateStatusUI then
+                            updateStatusUI(string.format("🔍 Đã quét hết đảo (chờ %.1fs -> Hop)...", math.max(0, Config.EmptyChestTimeout - elapsed)), Color3.fromRGB(250, 204, 96))
+                        end
+                        if elapsed >= Config.EmptyChestTimeout then
+                            State.NoChestSince = nil
+                            State.PatrolOrder = nil
+                            State.PatrolIslandIdx = 1
+                            hopServer("Đã quét hết các đảo, không còn rương")
+                        end
+                    else
+                        State.PatrolOrder = nil
+                        State.PatrolIslandIdx = 1
+                    end
+                else
+                    State.NoChestSince = nil
+                    local wp = patrolList[State.PatrolIslandIdx]
+                    State.MoveTargetPos = wp.Pos
+                    pcall(function() LocalPlayer:RequestStreamAroundAsync(wp.Pos) end)
+                    local dWp = (root.Position - wp.Pos).Magnitude
+                    if updateStatusUI then
+                        local prefix = (State.PatrolIslandIdx == 1) and "🏝️ Đang quét đảo hiện tại" or string.format("🗺️ Sang đảo khác [%d/%d]", State.PatrolIslandIdx, #patrolList)
+                        updateStatusUI(string.format("%s: %s (%dm)", prefix, wp.Name, math.floor(dWp)), Color3.fromRGB(88, 166, 255))
+                    end
+                    if dWp <= 110 then
+                        if not State.PatrolArrivedClock then
+                            State.PatrolArrivedClock = os.clock()
+                        elseif (os.clock() - State.PatrolArrivedClock) >= 1.3 then
+                            State.PatrolArrivedClock = nil
+                            State.PatrolIslandIdx = State.PatrolIslandIdx + 1
+                        end
+                    else
+                        State.PatrolArrivedClock = nil
+                    end
+                end
+            end
+        else
+            State.MoveTargetPos = nil
+        end
+    end
+end)
+
+-- ============================================================================
+-- 6. GIAO DIỆN ĐIỀU KHIỂN (DARK SLATE)
+-- ============================================================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "RonovaHub_GUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local function mountGui(gui)
+    if gethui then
+        local ok = pcall(function() gui.Parent = gethui() end)
+        if ok and gui.Parent then return end
+    end
+    if CoreGui then
+        local ok = pcall(function() gui.Parent = CoreGui end)
+        if ok and gui.Parent then return end
+    end
+    local pGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+    if pGui then pcall(function() gui.Parent = pGui end) end
+end
+mountGui(ScreenGui)
+
+local RonovaAvatarFileName = "RonovaHub_Avatar_Circle.png"
+local RonovaAvatarBase64 = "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"
+
+local function decodeBase64(data)
+    local b = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local lookup = {}
+    for i = 1, #b do
+        lookup[string.byte(b, i)] = i - 1
+    end
+    data = string.gsub(data, "[^" .. b .. "=]", "")
+    local out = {}
+    local n = #data
+    for i = 1, n, 4 do
+        local c1 = lookup[string.byte(data, i)] or 0
+        local c2 = lookup[string.byte(data, i + 1)] or 0
+        local b3 = string.byte(data, i + 2)
+        local b4 = string.byte(data, i + 3)
+        local c3 = (b3 and b3 ~= 61) and (lookup[b3] or 0) or 0
+        local c4 = (b4 and b4 ~= 61) and (lookup[b4] or 0) or 0
+        local triple = c1 * 262144 + c2 * 4096 + c3 * 64 + c4
+        local byte1 = math.floor(triple / 65536) % 256
+        local byte2 = math.floor(triple / 256) % 256
+        local byte3 = triple % 256
+        if b3 == 61 then
+            out[#out + 1] = string.char(byte1)
+        elseif b4 == 61 then
+            out[#out + 1] = string.char(byte1, byte2)
+        else
+            out[#out + 1] = string.char(byte1, byte2, byte3)
+        end
+    end
+    return table.concat(out)
+end
+
+local function loadRonovaAvatarAsset()
+    local assetUrl = ""
+    pcall(function()
+        local pngBytes = decodeBase64(RonovaAvatarBase64)
+        if writefile then
+            writefile(RonovaAvatarFileName, pngBytes)
+        end
+        local customAssetFn = getcustomasset or getsynasset
+        if customAssetFn then
+            local ok, res = pcall(customAssetFn, RonovaAvatarFileName)
+            if ok and type(res) == "string" and #res > 0 then
+                assetUrl = res
+            end
+        end
+    end)
+    return assetUrl
+end
+
+local function buildUI()
+    local ronovaAvatarAsset = loadRonovaAvatarAsset()
+    local C = {
+        Bg      = Color3.fromRGB(13, 17, 26),
+        Card    = Color3.fromRGB(20, 27, 41),
+        Btn     = Color3.fromRGB(28, 37, 56),
+        Border  = Color3.fromRGB(40, 52, 76),
+        Blue    = Color3.fromRGB(88, 166, 255),
+        Green   = Color3.fromRGB(82, 226, 154),
+        Gold    = Color3.fromRGB(250, 204, 96),
+        Red     = Color3.fromRGB(220, 76, 98),
+        White   = Color3.fromRGB(240, 245, 252),
+        Muted   = Color3.fromRGB(140, 155, 178)
+    }
+
+    local Main = Instance.new("Frame")
+    Main.Size = UDim2.new(0, 360, 0, 452)
+    Main.Position = UDim2.new(0.5, -180, 0.5, -226)
+    Main.BackgroundColor3 = C.Bg
+    Main.BorderSizePixel = 0
+    Main.Parent = ScreenGui
+    Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 12)
+    local st = Instance.new("UIStroke", Main)
+    st.Color = C.Border
+    st.Thickness = 1.4
+
+    -- Dragging
+    local Top = Instance.new("Frame")
+    Top.Size = UDim2.new(1, 0, 0, 38)
+    Top.BackgroundColor3 = C.Card
+    Top.BorderSizePixel = 0
+    Top.Parent = Main
+    Instance.new("UICorner", Top).CornerRadius = UDim.new(0, 12)
+
+    -- Nút tròn Avatar Ronova nổi trên màn hình để bật/tắt UI (hỗ trợ kéo thả PC & Mobile)
+    local FloatBtn = Instance.new("TextButton")
+    FloatBtn.Name = "RonovaHubToggleButton"
+    FloatBtn.Size = UDim2.new(0, 54, 0, 54)
+    FloatBtn.Position = UDim2.new(0, 18, 0.44, 0)
+    FloatBtn.BackgroundColor3 = C.Card
+    FloatBtn.Text = (ronovaAvatarAsset ~= "" and "") or "R"
+    FloatBtn.TextColor3 = C.Red
+    FloatBtn.TextSize = 20
+    FloatBtn.Font = Enum.Font.GothamBold
+    FloatBtn.ClipsDescendants = true
+    FloatBtn.Parent = ScreenGui
+    Instance.new("UICorner", FloatBtn).CornerRadius = UDim.new(1, 0)
+    local FloatStroke = Instance.new("UIStroke", FloatBtn)
+    FloatStroke.Color = C.Red
+    FloatStroke.Thickness = 2
+
+    local FloatAvatar = Instance.new("ImageLabel")
+    FloatAvatar.Name = "RonovaAvatarCircle"
+    FloatAvatar.Size = UDim2.new(1, 0, 1, 0)
+    FloatAvatar.BackgroundTransparency = 1
+    FloatAvatar.Image = ronovaAvatarAsset
+    FloatAvatar.Parent = FloatBtn
+    Instance.new("UICorner", FloatAvatar).CornerRadius = UDim.new(1, 0)
+
+    local TopAvatar = Instance.new("ImageLabel")
+    TopAvatar.Name = "TopRonovaAvatar"
+    TopAvatar.Size = UDim2.new(0, 26, 0, 26)
+    TopAvatar.Position = UDim2.new(0, 10, 0.5, -13)
+    TopAvatar.BackgroundColor3 = C.Bg
+    TopAvatar.Image = ronovaAvatarAsset
+    TopAvatar.ClipsDescendants = true
+    TopAvatar.Parent = Top
+    Instance.new("UICorner", TopAvatar).CornerRadius = UDim.new(1, 0)
+    local TopAvStroke = Instance.new("UIStroke", TopAvatar)
+    TopAvStroke.Color = C.Red
+    TopAvStroke.Thickness = 1.2
+
+    local Title = Instance.new("TextLabel")
+    Title.Size = UDim2.new(1, -82, 1, 0)
+    Title.Position = UDim2.new(0, 44, 0, 0)
+    Title.BackgroundTransparency = 1
+    Title.Text = "RONOVA HUB  |  AUTO CHEST & HOP"
+    Title.TextColor3 = C.White
+    Title.Font = Enum.Font.GothamBold
+    Title.TextSize = 13
+    Title.TextXAlignment = Enum.TextXAlignment.Left
+    Title.Parent = Top
+
+    local MinBtn = Instance.new("TextButton")
+    MinBtn.Size = UDim2.new(0, 26, 0, 26)
+    MinBtn.Position = UDim2.new(1, -34, 0.5, -13)
+    MinBtn.BackgroundColor3 = C.Btn
+    MinBtn.Text = "—"
+    MinBtn.TextColor3 = C.White
+    MinBtn.Font = Enum.Font.GothamBold
+    MinBtn.TextSize = 12
+    MinBtn.Parent = Top
+    Instance.new("UICorner", MinBtn).CornerRadius = UDim.new(0, 6)
+
+    do
+        local dragging, dragStart, startPos = false, nil, nil
+        table.insert(State.Connections, Top.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                dragStart = input.Position
+                startPos = Main.Position
+            end
+        end))
+        table.insert(State.Connections, UserInputService.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local d = input.Position - dragStart
+                Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end))
+        table.insert(State.Connections, UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end))
+    end
+
+    -- Stats & Status Card
+    local InfoCard = Instance.new("Frame")
+    InfoCard.Size = UDim2.new(1, -24, 0, 56)
+    InfoCard.Position = UDim2.new(0, 12, 0, 46)
+    InfoCard.BackgroundColor3 = C.Card
+    InfoCard.Parent = Main
+    Instance.new("UICorner", InfoCard).CornerRadius = UDim.new(0, 8)
+
+    local StatsLbl = Instance.new("TextLabel")
+    StatsLbl.Size = UDim2.new(1, -16, 0, 22)
+    StatsLbl.Position = UDim2.new(0, 8, 0, 6)
+    StatsLbl.BackgroundTransparency = 1
+    StatsLbl.Text = "Rương server này: 0 / 15  |  Tổng: 0"
+    StatsLbl.TextColor3 = C.White
+    StatsLbl.Font = Enum.Font.GothamBold
+    StatsLbl.TextSize = 12
+    StatsLbl.TextXAlignment = Enum.TextXAlignment.Left
+    StatsLbl.Parent = InfoCard
+
+    local StatusLbl = Instance.new("TextLabel")
+    StatusLbl.Size = UDim2.new(1, -16, 0, 22)
+    StatusLbl.Position = UDim2.new(0, 8, 0, 28)
+    StatusLbl.BackgroundTransparency = 1
+    StatusLbl.Text = "Trạng thái: Đang chờ bật..."
+    StatusLbl.TextColor3 = C.Muted
+    StatusLbl.Font = Enum.Font.GothamMedium
+    StatusLbl.TextSize = 11
+    StatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+    StatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    StatusLbl.Parent = InfoCard
+
+    updateStatusUI = function(msg, col)
+        StatusLbl.Text = tostring(msg or "")
+        StatusLbl.TextColor3 = col or C.White
+    end
+
+    updateStatsUI = function()
+        StatsLbl.Text = string.format(
+            "Rương server này: %d / %d  |  Tổng: %d",
+            State.CollectedInServer, tonumber(Config.TargetChestsBeforeHop) or 15, State.TotalCollected
+        )
+    end
+    updateStatsUI()
+
+    -- Toggle Auto Chest
+    local ToggleBtn = Instance.new("TextButton")
+    ToggleBtn.Size = UDim2.new(1, -24, 0, 38)
+    ToggleBtn.Position = UDim2.new(0, 12, 0, 110)
+    ToggleBtn.BackgroundColor3 = C.Btn
+    ToggleBtn.TextColor3 = C.White
+    ToggleBtn.Font = Enum.Font.GothamBold
+    ToggleBtn.TextSize = 12
+    ToggleBtn.Parent = Main
+    Instance.new("UICorner", ToggleBtn).CornerRadius = UDim.new(0, 8)
+    local tStroke = Instance.new("UIStroke", ToggleBtn)
+    tStroke.Thickness = 1.2
+
+    syncToggleVisual = function()
+        if Config.Enabled then
+            ToggleBtn.Text = "🟢 ĐANG BẬT: Auto Nhặt Rương & Hop"
+            tStroke.Color = C.Green
+        else
+            ToggleBtn.Text = "⚪ ĐANG TẮT: Bấm Để Bắt Đầu Nhặt Rương"
+            tStroke.Color = C.Border
+        end
+    end
+    syncToggleVisual()
+
+    ToggleBtn.MouseButton1Click:Connect(function()
+        Config.Enabled = not Config.Enabled
+        State.FoundSpecialItem = nil
+        State.NoChestSince = nil
+        State.PatrolOrder = nil
+        State.PatrolIslandIdx = 1
+        saveConfig()
+        syncToggleVisual()
+        if Config.Enabled then
+            updateStatusUI("🚀 Bắt đầu tìm và nhặt rương...", C.Blue)
+        else
+            State.IsHopping = false
+            State.MoveTargetPos = nil
+            removeAntiFall()
+            updateStatusUI("🛑 Đã dừng Auto Nhặt Rương", C.Gold)
+        end
+    end)
+
+    -- Chỉnh số lượng rương trước khi Hop
+    local TargetRow = Instance.new("Frame")
+    TargetRow.Size = UDim2.new(1, -24, 0, 38)
+    TargetRow.Position = UDim2.new(0, 12, 0, 156)
+    TargetRow.BackgroundColor3 = C.Card
+    TargetRow.Parent = Main
+    Instance.new("UICorner", TargetRow).CornerRadius = UDim.new(0, 8)
+
+    local function makeStepBtn(parent, txt, pos, w, col)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0, w, 1, -10)
+        b.Position = pos
+        b.BackgroundColor3 = C.Btn
+        b.Text = txt
+        b.TextColor3 = col
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 11
+        b.ZIndex = 3
+        b.Parent = parent
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+        return b
+    end
+
+    local m5 = makeStepBtn(TargetRow, "-5", UDim2.new(0, 6, 0, 5), 34, C.Gold)
+    local m1 = makeStepBtn(TargetRow, "-1", UDim2.new(0, 44, 0, 5), 32, C.Gold)
+    local p1 = makeStepBtn(TargetRow, "+1", UDim2.new(1, -76, 0, 5), 32, C.Green)
+    local p5 = makeStepBtn(TargetRow, "+5", UDim2.new(1, -40, 0, 5), 34, C.Green)
+
+    local TargetLbl = Instance.new("TextLabel")
+    TargetLbl.Size = UDim2.new(1, -168, 1, 0)
+    TargetLbl.Position = UDim2.new(0, 82, 0, 0)
+    TargetLbl.BackgroundTransparency = 1
+    TargetLbl.Text = "Số rương rồi Hop: " .. tostring(Config.TargetChestsBeforeHop)
+    TargetLbl.TextColor3 = C.White
+    TargetLbl.Font = Enum.Font.GothamBold
+    TargetLbl.TextSize = 11
+    TargetLbl.ZIndex = 2
+    TargetLbl.Parent = TargetRow
+
+    local function adjustTargetChests(delta)
+        local cur = tonumber(Config.TargetChestsBeforeHop) or 15
+        Config.TargetChestsBeforeHop = math.max(1, math.min(999, cur + delta))
+        TargetLbl.Text = "Số rương rồi Hop: " .. tostring(Config.TargetChestsBeforeHop)
+        saveConfig()
+        updateStatsUI()
+        updateStatusUI("🎯 Đã chỉnh mục tiêu Hop -> " .. tostring(Config.TargetChestsBeforeHop) .. " rương", C.Blue)
+    end
+    m5.MouseButton1Click:Connect(function() adjustTargetChests(-5) end)
+    m1.MouseButton1Click:Connect(function() adjustTargetChests(-1) end)
+    p1.MouseButton1Click:Connect(function() adjustTargetChests(1) end)
+    p5.MouseButton1Click:Connect(function() adjustTargetChests(5) end)
+
+    -- Chỉnh tốc độ bay
+    local SpeedRow = Instance.new("Frame")
+    SpeedRow.Size = UDim2.new(1, -24, 0, 38)
+    SpeedRow.Position = UDim2.new(0, 12, 0, 202)
+    SpeedRow.BackgroundColor3 = C.Card
+    SpeedRow.Parent = Main
+    Instance.new("UICorner", SpeedRow).CornerRadius = UDim.new(0, 8)
+
+    local sm10 = makeStepBtn(SpeedRow, "-20", UDim2.new(0, 6, 0, 5), 40, C.Gold)
+    local sp10 = makeStepBtn(SpeedRow, "+20", UDim2.new(1, -46, 0, 5), 40, C.Green)
+    local SpeedLbl = Instance.new("TextLabel")
+    SpeedLbl.Size = UDim2.new(1, -104, 1, 0)
+    SpeedLbl.Position = UDim2.new(0, 52, 0, 0)
+    SpeedLbl.BackgroundTransparency = 1
+    SpeedLbl.Text = "Tốc độ bay: " .. tostring(Config.FlySpeed)
+    SpeedLbl.TextColor3 = C.Blue
+    SpeedLbl.Font = Enum.Font.GothamBold
+    SpeedLbl.TextSize = 11
+    SpeedLbl.Parent = SpeedRow
+
+    local function adjustSpeed(delta)
+        Config.FlySpeed = math.max(80, math.min(450, Config.FlySpeed + delta))
+        SpeedLbl.Text = "Tốc độ bay: " .. tostring(Config.FlySpeed)
+        saveConfig()
+    end
+    sm10.MouseButton1Click:Connect(function() adjustSpeed(-20) end)
+    sp10.MouseButton1Click:Connect(function() adjustSpeed(20) end)
+
+    -- Toggle dừng khi ra Cup / Key Râu Đen
+    local StopSpecialBtn = Instance.new("TextButton")
+    StopSpecialBtn.Size = UDim2.new(1, -24, 0, 34)
+    StopSpecialBtn.Position = UDim2.new(0, 12, 0, 248)
+    StopSpecialBtn.BackgroundColor3 = C.Card
+    StopSpecialBtn.Text = "🏆 Dừng Khi Ra Cup / Key Râu Đen: " .. (Config.StopOnSpecialItem and "BẬT" or "TẮT")
+    StopSpecialBtn.TextColor3 = Config.StopOnSpecialItem and C.Green or C.Muted
+    StopSpecialBtn.Font = Enum.Font.GothamBold
+    StopSpecialBtn.TextSize = 11
+    StopSpecialBtn.Parent = Main
+    Instance.new("UICorner", StopSpecialBtn).CornerRadius = UDim.new(0, 8)
+    StopSpecialBtn.MouseButton1Click:Connect(function()
+        Config.StopOnSpecialItem = not Config.StopOnSpecialItem
+        StopSpecialBtn.Text = "🏆 Dừng Khi Ra Cup / Key Râu Đen: " .. (Config.StopOnSpecialItem and "BẬT" or "TẮT")
+        StopSpecialBtn.TextColor3 = Config.StopOnSpecialItem and C.Green or C.Muted
+    end)
+
+    -- Hàng nút Hop Ngay & Đóng
+    local HopNowBtn = Instance.new("TextButton")
+    HopNowBtn.Size = UDim2.new(0.48, -14, 0, 32)
+    HopNowBtn.Position = UDim2.new(0, 12, 0, 290)
+    HopNowBtn.BackgroundColor3 = C.Btn
+    HopNowBtn.Text = "🌐 Hop Ngay"
+    HopNowBtn.TextColor3 = C.Blue
+    HopNowBtn.Font = Enum.Font.GothamBold
+    HopNowBtn.TextSize = 11
+    HopNowBtn.Parent = Main
+    Instance.new("UICorner", HopNowBtn).CornerRadius = UDim.new(0, 8)
+    HopNowBtn.MouseButton1Click:Connect(function()
+        hopServer("Hop thủ công", true)
+    end)
+
+    local ResetCountBtn = Instance.new("TextButton")
+    ResetCountBtn.Size = UDim2.new(0.52, -14, 0, 32)
+    ResetCountBtn.Position = UDim2.new(0.48, 2, 0, 290)
+    ResetCountBtn.BackgroundColor3 = C.Btn
+    ResetCountBtn.Text = "🔄 Đặt Lại Đếm Rương"
+    ResetCountBtn.TextColor3 = C.Gold
+    ResetCountBtn.Font = Enum.Font.GothamBold
+    ResetCountBtn.TextSize = 11
+    ResetCountBtn.Parent = Main
+    Instance.new("UICorner", ResetCountBtn).CornerRadius = UDim.new(0, 8)
+    ResetCountBtn.MouseButton1Click:Connect(function()
+        State.CollectedInServer = 0
+        State.VisitedChests = {}
+        State.PatrolOrder = nil
+        State.PatrolIslandIdx = 1
+        updateStatsUI()
+        updateStatusUI("🔄 Đã đặt lại bộ đếm rương server này", C.Blue)
+    end)
+
+    -- Webhook URL TextBox
+    local WebhookBox = Instance.new("TextBox")
+    WebhookBox.Size = UDim2.new(1, -24, 0, 32)
+    WebhookBox.Position = UDim2.new(0, 12, 0, 330)
+    WebhookBox.BackgroundColor3 = C.Card
+    WebhookBox.PlaceholderText = "Dán link Discord Webhook vào đây..."
+    WebhookBox.PlaceholderColor3 = C.Muted
+    WebhookBox.Text = tostring(Config.WebhookUrl or "")
+    WebhookBox.TextColor3 = C.White
+    WebhookBox.Font = Enum.Font.GothamMedium
+    WebhookBox.TextSize = 11
+    WebhookBox.ClearTextOnFocus = false
+    WebhookBox.TextTruncate = Enum.TextTruncate.AtEnd
+    WebhookBox.Parent = Main
+    Instance.new("UICorner", WebhookBox).CornerRadius = UDim.new(0, 8)
+    local wbStroke = Instance.new("UIStroke", WebhookBox)
+    wbStroke.Color = C.Border
+    wbStroke.Thickness = 1
+
+    WebhookBox.FocusLost:Connect(function()
+        Config.WebhookUrl = tostring(WebhookBox.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        saveConfig()
+    end)
+
+    -- Toggle Webhook + Test Webhook
+    local WebhookToggleBtn = Instance.new("TextButton")
+    WebhookToggleBtn.Size = UDim2.new(0.64, -14, 0, 32)
+    WebhookToggleBtn.Position = UDim2.new(0, 12, 0, 370)
+    WebhookToggleBtn.BackgroundColor3 = C.Card
+    WebhookToggleBtn.Text = "🔔 Webhook: " .. (Config.WebhookEnabled and "BẬT" or "TẮT")
+    WebhookToggleBtn.TextColor3 = Config.WebhookEnabled and C.Green or C.Muted
+    WebhookToggleBtn.Font = Enum.Font.GothamBold
+    WebhookToggleBtn.TextSize = 11
+    WebhookToggleBtn.Parent = Main
+    Instance.new("UICorner", WebhookToggleBtn).CornerRadius = UDim.new(0, 8)
+
+    WebhookToggleBtn.MouseButton1Click:Connect(function()
+        Config.WebhookUrl = tostring(WebhookBox.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        Config.WebhookEnabled = not Config.WebhookEnabled
+        saveConfig()
+        WebhookToggleBtn.Text = "🔔 Webhook: " .. (Config.WebhookEnabled and "BẬT" or "TẮT")
+        WebhookToggleBtn.TextColor3 = Config.WebhookEnabled and C.Green or C.Muted
+        if Config.WebhookEnabled then
+            updateStatusUI("🔔 Đã BẬT thông báo Webhook khi ra Cup / Key", C.Green)
+        else
+            updateStatusUI("🔕 Đã tắt thông báo Webhook", C.Gold)
+        end
+    end)
+
+    local WebhookTestBtn = Instance.new("TextButton")
+    WebhookTestBtn.Size = UDim2.new(0.36, -14, 0, 32)
+    WebhookTestBtn.Position = UDim2.new(0.64, 2, 0, 370)
+    WebhookTestBtn.BackgroundColor3 = C.Btn
+    WebhookTestBtn.Text = "📨 Test"
+    WebhookTestBtn.TextColor3 = C.Blue
+    WebhookTestBtn.Font = Enum.Font.GothamBold
+    WebhookTestBtn.TextSize = 11
+    WebhookTestBtn.Parent = Main
+    Instance.new("UICorner", WebhookTestBtn).CornerRadius = UDim.new(0, 8)
+    WebhookTestBtn.MouseButton1Click:Connect(function()
+        Config.WebhookUrl = tostring(WebhookBox.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        sendWebhookNotification(
+            "🔔 Test Webhook Thành Công",
+            "Kết nối Webhook cho **Ronova Hub** đang hoạt động bình thường!",
+            5810175,
+            true
+        )
+    end)
+
+    -- Auto Chọn Phe + Chọn Phe (Pirates / Marines)
+    local AutoTeamBtn = Instance.new("TextButton")
+    AutoTeamBtn.Size = UDim2.new(0.58, -14, 0, 32)
+    AutoTeamBtn.Position = UDim2.new(0, 12, 0, 410)
+    AutoTeamBtn.BackgroundColor3 = C.Card
+    AutoTeamBtn.Text = "🏴‍☠️ Tự Chọn Phe: " .. (Config.AutoSelectTeam and "BẬT" or "TẮT")
+    AutoTeamBtn.TextColor3 = Config.AutoSelectTeam and C.Green or C.Muted
+    AutoTeamBtn.Font = Enum.Font.GothamBold
+    AutoTeamBtn.TextSize = 11
+    AutoTeamBtn.Parent = Main
+    Instance.new("UICorner", AutoTeamBtn).CornerRadius = UDim.new(0, 8)
+
+    local TeamSideBtn = Instance.new("TextButton")
+    TeamSideBtn.Size = UDim2.new(0.42, -14, 0, 32)
+    TeamSideBtn.Position = UDim2.new(0.58, 2, 0, 410)
+    TeamSideBtn.BackgroundColor3 = C.Btn
+    TeamSideBtn.Font = Enum.Font.GothamBold
+    TeamSideBtn.TextSize = 11
+    TeamSideBtn.Parent = Main
+    Instance.new("UICorner", TeamSideBtn).CornerRadius = UDim.new(0, 8)
+
+    local function syncTeamSideBtn()
+        if Config.SelectedTeam == "Marines" then
+            TeamSideBtn.Text = "⚓ Hải Quân"
+            TeamSideBtn.TextColor3 = C.Blue
+        else
+            TeamSideBtn.Text = "🏴‍☠️ Hải Tặc"
+            TeamSideBtn.TextColor3 = C.Gold
+        end
+    end
+    syncTeamSideBtn()
+
+    AutoTeamBtn.MouseButton1Click:Connect(function()
+        Config.AutoSelectTeam = not Config.AutoSelectTeam
+        AutoTeamBtn.Text = "🏴‍☠️ Tự Chọn Phe: " .. (Config.AutoSelectTeam and "BẬT" or "TẮT")
+        AutoTeamBtn.TextColor3 = Config.AutoSelectTeam and C.Green or C.Muted
+        saveConfig()
+        if Config.AutoSelectTeam then
+            ensureSelectedTeam(true)
+            updateStatusUI("🏴‍☠️ Đã BẬT Tự Chọn Phe (" .. tostring(Config.SelectedTeam) .. ")", C.Green)
+        else
+            updateStatusUI("Đã tắt Tự Chọn Phe", C.Gold)
+        end
+    end)
+
+    TeamSideBtn.MouseButton1Click:Connect(function()
+        Config.SelectedTeam = (Config.SelectedTeam == "Pirates") and "Marines" or "Pirates"
+        syncTeamSideBtn()
+        saveConfig()
+        if Config.AutoSelectTeam then
+            ensureSelectedTeam(true)
+        end
+        updateStatusUI("Đã đổi phe mặc định -> " .. tostring(Config.SelectedTeam), C.Blue)
+    end)
+
+    do
+        local fDrag, fMoved, fStart, fPos = false, false, nil, nil
+        table.insert(State.Connections, FloatBtn.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                fDrag = true
+                fMoved = false
+                fStart = input.Position
+                fPos = FloatBtn.Position
+            end
+        end))
+        table.insert(State.Connections, UserInputService.InputChanged:Connect(function(input)
+            if fDrag and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local d = input.Position - fStart
+                if d.Magnitude > 5 then
+                    fMoved = true
+                end
+                FloatBtn.Position = UDim2.new(fPos.X.Scale, fPos.X.Offset + d.X, fPos.Y.Scale, fPos.Y.Offset + d.Y)
+            end
+        end))
+        table.insert(State.Connections, UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                fDrag = false
+            end
+        end))
+        FloatBtn.MouseButton1Click:Connect(function()
+            if not fMoved then
+                Main.Visible = not Main.Visible
+            end
+        end)
+    end
+
+    MinBtn.MouseButton1Click:Connect(function()
+        Main.Visible = not Main.Visible
+    end)
+    table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input, gp)
+        if not gp and input.KeyCode == Config.ToggleKey then
+            Main.Visible = not Main.Visible
+        end
+    end))
+end
+buildUI()
+
+local function cleanup()
+    State.Running = false
+    Config.Enabled = false
+    State.IsHopping = false
+    State.MoveTargetPos = nil
+    removeAntiFall()
+    for _, c in ipairs(State.Connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    pcall(function()
+        if ScreenGui then ScreenGui:Destroy() end
+    end)
+end
+
+env.__AutoChestHopCleanup = cleanup
